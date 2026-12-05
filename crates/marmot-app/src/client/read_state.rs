@@ -147,6 +147,7 @@ pub(crate) struct AccountAnswers {
     /// (a column only it decodes holds another type), from the list's own
     /// statement: their status goes to the worker. Empty when the list failed.
     pub(crate) prepared_group_image_records_unread: HashSet<String>,
+    pub(crate) device_link_activity: Option<Vec<crate::DeviceLinkAttempt>>,
     pub(crate) started_fresh: ReadAnswer<bool>,
     pub(crate) chat_history_imports: ReadAnswer<Vec<ChatHistoryImport>>,
     /// The account's recovery status, whose notices `HistoryNotices` lists
@@ -168,6 +169,7 @@ impl AccountAnswers {
             backup_restore_updates: _,
             prepared_group_images,
             prepared_group_image_records_unread: _,
+            device_link_activity: _,
             started_fresh,
             chat_history_imports,
             recovery_status,
@@ -194,6 +196,7 @@ impl AccountAnswers {
             backup_restore_updates,
             prepared_group_images,
             prepared_group_image_records_unread,
+            device_link_activity,
             started_fresh,
             chat_history_imports,
             recovery_status,
@@ -230,6 +233,7 @@ impl AccountAnswers {
                 PartialEq::eq,
             )
             && *prepared_group_image_records_unread == other.prepared_group_image_records_unread
+            && *device_link_activity == other.device_link_activity
             && same_answer(started_fresh, &other.started_fresh, PartialEq::eq)
             && same_answer(
                 chat_history_imports,
@@ -956,6 +960,7 @@ fn empty_account_answers() -> AccountAnswers {
         backup_restore_updates: watch::channel(BackupRestoreStatus::default()).1,
         prepared_group_images: Ok(Vec::new()),
         prepared_group_image_records_unread: HashSet::new(),
+        device_link_activity: None,
         started_fresh: Ok(false),
         chat_history_imports: Ok(Vec::new()),
         recovery_status: Ok(Arc::default()),
@@ -1563,6 +1568,27 @@ impl ReadStatePublisher {
         self.sender.borrow().clone()
     }
 
+    /// Publish the current version without its incoming link activity, and
+    /// every other answer as it is; whether there was activity to withdraw.
+    /// The worker calls it when it drops the client whose pairing sessions
+    /// the activity lists, so hosts read it as unavailable until a reopened
+    /// client publishes its own.
+    pub(crate) fn withdraw_device_link_activity(&mut self) -> bool {
+        let current = self.current();
+        if current.version == 0 || current.account.device_link_activity.is_none() {
+            return false;
+        }
+        let mut account = AccountAnswers::clone(&current.account);
+        account.device_link_activity = None;
+        self.sender.send_replace(Arc::new(ReadState {
+            version: current.version + 1,
+            valid_until: current.valid_until,
+            account: Arc::new(account),
+            groups: Arc::clone(&current.groups),
+        }));
+        true
+    }
+
     fn uploads_in_flight(&self) -> Option<HashSet<String>> {
         self.uploads_in_flight
             .lock()
@@ -2063,6 +2089,7 @@ fn account_answers(
         backup_restore_updates: client.watch_backup_restore().receiver,
         prepared_group_images,
         prepared_group_image_records_unread,
+        device_link_activity: client.device_link_activity(),
         started_fresh: arc_err(client.started_fresh()),
         chat_history_imports: arc_err(client.chat_history_imports()),
         recovery_status,
@@ -3011,6 +3038,11 @@ pub(crate) mod oracle {
             "started fresh",
             &state.account.started_fresh,
             &client.started_fresh(),
+        );
+        assert_eq!(
+            state.account.device_link_activity,
+            client.device_link_activity(),
+            "device link activity"
         );
         same(
             window,
