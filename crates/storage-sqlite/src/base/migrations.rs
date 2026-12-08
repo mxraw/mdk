@@ -493,6 +493,8 @@ mod migration_0250_account_groups_reinitialized;
 mod migration_0251_app_group_reinit_continuity;
 #[path = "migrations/0252_push_v2_state.rs"]
 mod migration_0252_push_v2_state;
+#[path = "migrations/0253_member_resync_schema_floor.rs"]
+mod migration_0253_member_resync_schema_floor;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1859,6 +1861,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0252_push_v2_state",
         suspend_foreign_keys: &[],
         apply: migration_0252_push_v2_state::apply,
+    },
+    Migration {
+        version: 253,
+        name: "0253_member_resync_schema_floor",
+        suspend_foreign_keys: &[],
+        apply: migration_0253_member_resync_schema_floor::apply,
     },
 ];
 
@@ -6558,6 +6566,23 @@ mod poll_response_edge_tests {
             params![&g_reinit_hex],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migration_0253_makes_a_reader_without_member_resync_refuse_the_database() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_through(&mut conn, 253).unwrap();
+        let without_member_resync = MIGRATIONS
+            .iter()
+            .position(|migration| migration.version == 253)
+            .unwrap();
+        assert!(matches!(
+            run(&mut conn, &MIGRATIONS[..without_member_resync]),
+            Err(StorageError::UnsupportedSchemaVersion {
+                found: 253,
+                latest_supported: 252,
+            })
+        ));
     }
 
     #[test]
