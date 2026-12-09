@@ -562,8 +562,11 @@ const APP_RUNTIME_LOCAL_WORKER_RESPONSE_WAIT: Duration = Duration::from_secs(10)
 /// bounded relay exchange.
 const APP_RUNTIME_WORKER_RESPONSE_WAIT: Duration = Duration::from_secs(2 * 60);
 /// Legacy media commands have a 15-minute transfer cap; leave one minute for
-/// queueing, projection, and response delivery. File uploads wait for their
-/// size-bounded endpoint attempts instead of using this outer deadline.
+/// queueing, projection, and response delivery. Uploads use it only while
+/// waiting for a media admission slot; once admitted they wait for their
+/// endpoint attempts, each under its own network deadlines, because an upload
+/// that a commit overtakes uploads again (mdk#2158), and Blossom signing is
+/// bounded by `BLOSSOM_AUTH_SIGN_WAIT` (mdk#4141).
 const APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT: Duration = Duration::from_secs(16 * 60);
 /// Cap for advisory account-setup steps (directory discovery/refresh): their
 /// results are best-effort, so a slow indexer must not stall login.
@@ -744,6 +747,10 @@ pub(crate) struct MarmotAppInner {
     /// test advances mute expiry and window wake-ups together.
     #[cfg(test)]
     pub(crate) chat_list_virtual_clock: Option<(i64, tokio::time::Instant)>,
+    /// The Blossom transport every client uses in place of its own, so a test
+    /// resolves media hosts its way.
+    #[cfg(test)]
+    pub(crate) test_blossom_transport: Option<crate::media::BlossomHttpTransport>,
     #[cfg(test)]
     pub(crate) directory_cache_open_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -2091,6 +2098,8 @@ impl MarmotApp {
                 #[cfg(test)]
                 chat_list_virtual_clock: None,
                 #[cfg(test)]
+                test_blossom_transport: None,
+                #[cfg(test)]
                 directory_cache_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(test)]
                 directory_handle_acquire_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2226,6 +2235,8 @@ impl MarmotApp {
                 directory_test_clock: None,
                 #[cfg(test)]
                 chat_list_virtual_clock: None,
+                #[cfg(test)]
+                test_blossom_transport: None,
                 #[cfg(test)]
                 directory_cache_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 #[cfg(test)]
@@ -2656,9 +2667,7 @@ impl MarmotApp {
             routing: open.routing,
             relay_plane: relay_plane.clone(),
             transport_signer: open.signer,
-            blossom_http_transport: crate::media::BlossomHttpTransport::new(
-                self.allow_loopback_blob_endpoints(),
-            ),
+            blossom_http_transport: self.client_blossom_transport(),
             state: open.state,
             seen_events_index,
             inbox_relay_checks: Default::default(),
@@ -9389,6 +9398,25 @@ impl MarmotApp {
 
     /// Chat-list time starts at `base_ms` and follows tokio's clock, which a
     /// test pauses and advances. Call inside the test's runtime.
+    /// Every client's Blossom transport: its own, or one a test installed.
+    fn client_blossom_transport(&self) -> crate::media::BlossomHttpTransport {
+        #[cfg(test)]
+        if let Some(transport) = &self.inner.test_blossom_transport {
+            return transport.clone();
+        }
+        crate::media::BlossomHttpTransport::new(self.allow_loopback_blob_endpoints())
+    }
+
+    /// Give every client `transport` for its Blossom requests. Test support only.
+    #[cfg(test)]
+    pub(crate) fn with_test_blossom_transport(
+        mut self,
+        transport: crate::media::BlossomHttpTransport,
+    ) -> Self {
+        self.inner_mut().test_blossom_transport = Some(transport);
+        self
+    }
+
     #[cfg(test)]
     fn with_virtual_chat_list_clock(mut self, base_ms: i64) -> Self {
         self.inner_mut().chat_list_virtual_clock = Some((base_ms, tokio::time::Instant::now()));

@@ -37,8 +37,10 @@ pub(crate) use crypto::{MediaKey, media_file_key_for_reference};
 mod group_image;
 mod host_safety;
 
+#[cfg(test)]
+pub(crate) use blossom::DnsResolver;
 pub(crate) use blossom::{
-    RatchetTreeHeadStatus, blossom_upload_endpoint_allowed, delete_blossom_blob,
+    RatchetTreeHeadStatus, UploadRules, blossom_upload_endpoint_allowed, delete_blossom_blob,
     delete_ratchet_tree_blob, head_ratchet_tree_blob, upload_blossom_blob,
     upload_ratchet_tree_blob,
 };

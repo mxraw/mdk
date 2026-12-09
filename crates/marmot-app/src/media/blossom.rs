@@ -90,7 +90,7 @@ const BLOSSOM_REDIRECT_LIMIT: usize = 5;
 /// and other substantial application artifacts.
 pub const MAX_ENCRYPTED_MEDIA_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 
-pub(super) type DnsResolver =
+pub(crate) type DnsResolver =
     Arc<dyn Fn(String, u16) -> BoxFuture<'static, Result<Vec<SocketAddr>, AppError>> + Send + Sync>;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -390,6 +390,7 @@ impl BlossomHttpTransport {
         transfer_timeout: Duration,
         resolver: DnsResolver,
     ) -> Self {
+        let resolver = bounded_dns_resolver(resolver, candidate_startup_timeout);
         Self {
             inner: Arc::new(BlossomHttpTransportInner {
                 origins: StdMutex::new(HashMap::new()),
@@ -466,7 +467,7 @@ impl BlossomHttpTransport {
     #[cfg(test)]
     /// Inject a resolver so tests can prove that expired origin leases are
     /// resolved and vetted again.
-    pub(super) fn for_test_with_resolver(
+    pub(crate) fn for_test_with_resolver(
         allow_loopback_http: bool,
         address_lease: Duration,
         candidate_startup_timeout: Duration,
@@ -601,17 +602,135 @@ impl BlossomHttpTransport {
     }
 }
 
-/// Resolve the full address set so every answer can be vetted before a client
-/// is pinned to that generation.
-fn system_dns_resolver() -> DnsResolver {
-    Arc::new(|domain, port| {
+/// Threads the Blossom lookup runtime may hold in the system resolver at once,
+/// and the slots that admit lookups to them: a lookup waits for a slot before
+/// it is submitted, so none ever queues on that pool.
+const BLOSSOM_DNS_LOOKUP_THREADS: usize = 4;
+
+/// The runtime Blossom host lookups run on, apart from the caller's. A
+/// deadline stops waiting for a lookup but cannot stop the system resolver,
+/// whose blocking thread runs until it returns; on the caller's blocking pool
+/// that thread could be the one a failed upload needs to release its staging
+/// and media permit (mdk#4148). `None` when the runtime cannot be built:
+/// lookups then run where they are awaited.
+fn blossom_dns_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .max_blocking_threads(BLOSSOM_DNS_LOOKUP_THREADS)
+                .thread_name("marmot-blossom-dns")
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Aborts a spawned lookup's task when its caller stops waiting.
+struct AbortLookupOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortLookupOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn dns_lookup_failed() -> AppError {
+    AppError::BlobStore("media host DNS lookup failed".into())
+}
+
+/// `resolver` with each lookup run on [`blossom_dns_runtime`] and bounded by
+/// `deadline`. An upload resolves its host before the request's own timeout
+/// starts, and nothing else bounds the lookup, so a resolver that never
+/// answers would hold the upload, its staging and its media permit
+/// (mdk#4148). The bound matches the download candidate's startup bound, and
+/// a lookup past it fails like one that found nothing.
+fn bounded_dns_resolver(resolver: DnsResolver, deadline: Duration) -> DnsResolver {
+    Arc::new(move |domain, port| {
+        let lookup = resolver(domain, port);
+        let lookup: BoxFuture<'static, Result<Vec<SocketAddr>, AppError>> =
+            match blossom_dns_runtime() {
+                Some(runtime) => {
+                    let task = runtime.spawn(lookup);
+                    let abort = AbortLookupOnDrop(task.abort_handle());
+                    Box::pin(async move {
+                        let _abort = abort;
+                        match task.await {
+                            Ok(addresses) => addresses,
+                            Err(error) if error.is_panic() => {
+                                std::panic::resume_unwind(error.into_panic())
+                            }
+                            Err(_) => Err(dns_lookup_failed()),
+                        }
+                    })
+                }
+                None => lookup,
+            };
         Box::pin(async move {
-            tokio::net::lookup_host((domain.as_str(), port))
+            tokio::time::timeout(deadline, lookup)
                 .await
-                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))
-                .map(|addrs| addrs.collect())
+                .unwrap_or_else(|_| Err(dns_lookup_failed()))
         })
     })
+}
+
+/// A blocking host lookup: a name and port to every address the system
+/// resolver returns for them.
+type BlockingLookup = Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+/// The process-wide slots admitting Blossom's blocking lookups, one per
+/// blocking thread of [`blossom_dns_runtime`], shared by every account.
+fn blossom_dns_slots() -> Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SLOTS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(BLOSSOM_DNS_LOOKUP_THREADS)))
+        .clone()
+}
+
+/// `lookup` on a blocking thread of [`blossom_dns_runtime`] once one of
+/// `slots` is free, in arrival order, whatever runtime awaits it. The slot
+/// moves into the blocking call and frees only when the system resolver
+/// returns, so a stalled lookup keeps it after its caller gave up; a caller
+/// that gives up while waiting leaves the queue having submitted nothing, so
+/// no expired lookup runs ahead of a live one (mdk#4148).
+fn admitted_blocking_resolver(
+    lookup: BlockingLookup,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> DnsResolver {
+    Arc::new(move |domain, port| {
+        let (lookup, slots) = (lookup.clone(), slots.clone());
+        Box::pin(async move {
+            let slot = slots
+                .acquire_owned()
+                .await
+                .map_err(|_| dns_lookup_failed())?;
+            let job = move || {
+                let _slot = slot;
+                lookup(&domain, port)
+            };
+            match blossom_dns_runtime() {
+                Some(runtime) => runtime.spawn_blocking(job),
+                None => tokio::task::spawn_blocking(job),
+            }
+            .await
+            .map_err(|_| dns_lookup_failed())?
+            .map_err(|_| dns_lookup_failed())
+        })
+    })
+}
+
+/// Resolve the full address set so every answer can be vetted before a client
+/// is pinned to that generation, admitted through [`blossom_dns_slots`].
+fn system_dns_resolver() -> DnsResolver {
+    admitted_blocking_resolver(
+        Arc::new(|domain: &str, port| {
+            std::net::ToSocketAddrs::to_socket_addrs(&(domain, port)).map(Iterator::collect)
+        }),
+        blossom_dns_slots(),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -675,14 +794,28 @@ pub(crate) struct FileUploadBody {
     pub(crate) open: Box<dyn Fn() -> Result<FileUploadStream, AppError> + Send + Sync>,
 }
 
-/// Streams one file-backed body to `server`. Reports progress as twice the
-/// body length plus the bytes sent, after the stage and hash passes.
+/// What a streamed upload asks of the server and its timing, by the kind of
+/// payload the host handed over. A re-upload after an epoch change keeps its
+/// first upload's rules, so a server that took the first one takes it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadRules {
+    /// File-backed: the descriptor must carry `sha256` and `size`, the
+    /// deadline grows with the body, and a body that stops moving fails.
+    File,
+    /// Host bytes, as [`upload_blossom_blob`] sends them: a descriptor may omit
+    /// `sha256` and `size`, under the fixed transfer deadline alone.
+    Bytes,
+}
+
+/// Streams one staged body to `server` under `rules`. Reports progress as
+/// twice the body length plus the bytes sent, after the stage and hash passes.
 pub(crate) async fn upload_blossom_file(
     server: &str,
     file: &FileUploadBody,
     signer: &dyn MarmotNostrSigner,
     transport: &BlossomHttpTransport,
     control: std::sync::Arc<super::file_transfer::MediaFileTransferControl>,
+    rules: UploadRules,
 ) -> Result<String, AppError> {
     use futures::TryStreamExt;
     control.check()?;
@@ -709,10 +842,11 @@ pub(crate) async fn upload_blossom_file(
     });
     let body = reqwest::Body::wrap_stream(stream);
     let hash = hex::encode(file.digest);
+    let file_rules = rules == UploadRules::File;
     let result = tokio::select! {
-        error = file_upload_idle_timeout(upload_observer) => Err(error),
+        error = file_upload_idle_timeout(upload_observer), if file_rules => Err(error),
         result = upload_blossom_body(server, body, file.len, &hash, signer, transport,
-            BLOSSOM_UPLOAD_CONTENT_TYPE, None, true) => result,
+            BLOSSOM_UPLOAD_CONTENT_TYPE, None, file_rules) => result,
         () = control.cancelled() => {
             return Err(AppError::InvalidEncryptedMedia("media transfer cancelled".into()));
         }
@@ -2169,9 +2303,13 @@ fn validated_media_domain_pin(
 /// The account-less profile-image fetch's clients: built once (the TLS
 /// roots are parsed once), but they pool no connection and resume no TLS
 /// session, so nothing links one caller's fetch to another's (mdk#3805).
+/// Their lookups have an account transport's bound and lookup runtime.
 static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
     std::sync::LazyLock::new(|| {
-        SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+        SharedMediaClients::new(
+            bounded_dns_resolver(system_dns_resolver(), BLOSSOM_CANDIDATE_STARTUP_TIMEOUT),
+            MediaPooling::Unpooled,
+        )
     });
 
 /// A client for one profile-image hop out of `clients`, `url`'s host vetted
@@ -2876,6 +3014,88 @@ fn reqwest_upload_error(err: reqwest::Error) -> AppError {
 #[cfg(test)]
 mod endpoint_tests {
     use super::*;
+
+    /// The account-less profile-image resolver looks hosts up on the lookup
+    /// runtime too: with the caller's only blocking thread held, a lookup of
+    /// `localhost` still answers instead of queueing behind it.
+    #[test]
+    fn an_account_less_lookup_answers_while_the_callers_blocking_pool_is_full() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (running, is_running) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            let holding = tokio::task::spawn_blocking(move || {
+                running.send(()).unwrap();
+                let _ = held.recv();
+            });
+            is_running.recv().unwrap();
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(30),
+                (UNPOOLED_PROFILE_MEDIA_HTTP.resolver)("localhost".into(), 80),
+            )
+            .await
+            .expect("the lookup is not queued behind the caller's held thread");
+            assert!(!resolved.unwrap().is_empty());
+            release.send(()).unwrap();
+            holding.await.unwrap();
+        });
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    /// A lookup that waits for a DNS slot and whose caller gives up never
+    /// reaches the blocking pool, and the slot it waited for goes to the next
+    /// live lookup: once the held lookup returns, a fresh one starts and the
+    /// expired one never does. A slot is held until the blocking lookup
+    /// returns, not until its caller stops waiting.
+    #[tokio::test]
+    async fn a_lookup_that_expires_waiting_for_a_slot_never_starts() {
+        let started = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(StdMutex::new(held));
+        let lookup: BlockingLookup = Arc::new({
+            let started = started.clone();
+            move |domain: &str, port| {
+                started.lock().unwrap().push(domain.to_owned());
+                if domain == "held.example" {
+                    let _ = held.lock().unwrap().recv();
+                }
+                Ok(vec![SocketAddr::from(([192, 0, 2, 1], port))])
+            }
+        });
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let resolver = admitted_blocking_resolver(lookup, slots.clone());
+        let holding = tokio::spawn(resolver("held.example".into(), 443));
+        while started.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            slots.available_permits(),
+            0,
+            "the held lookup keeps its slot"
+        );
+        // On this single-threaded runtime one yield runs the waiting lookup up
+        // to its slot; then its caller gives up, as a deadline does.
+        let expired = tokio::spawn(resolver("expired.example".into(), 443));
+        tokio::task::yield_now().await;
+        assert!(!expired.is_finished(), "the lookup waits for the slot");
+        expired.abort();
+        assert!(expired.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert!(holding.await.unwrap().is_ok());
+        let fresh = resolver("fresh.example".into(), 443).await.unwrap();
+        assert_eq!(fresh, vec![SocketAddr::from(([192, 0, 2, 1], 443))]);
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec!["held.example".to_owned(), "fresh.example".to_owned()],
+            "the expired lookup never started"
+        );
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[test]
     fn blossom_operation_urls_preserve_the_server_base_path() {
