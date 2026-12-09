@@ -383,6 +383,7 @@ fn replay_query_work() {
             .unwrap();
         assert_eq!(remaining, count + 4);
 
+        // Includes the cascade into `group_member_state`.
         measured(&store, "local deletion frontier", 450, || {
             store.delete_local_group_data("cc").unwrap();
         });
@@ -808,8 +809,9 @@ fn pinned_chat_query_work() {
                 &format!("pinned chats rows={count}"),
                 // Includes the bounded source join and two output columns for
                 // pinned preview retention. System provenance still skips its
-                // separate authenticated-event probe for ordinary/empty rows.
-                count * 192,
+                // separate authenticated-event probe for ordinary/empty rows, and
+                // one indexed session-title probe per row.
+                count * 208,
                 || app.chat_list_rows(crate::ChatListQuery::default()).unwrap(),
             );
             assert_eq!(rows.len(), count as usize);

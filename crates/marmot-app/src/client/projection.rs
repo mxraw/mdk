@@ -763,6 +763,7 @@ impl AppClient {
             }
         }
         self.reconcile_disband_drafts();
+        self.sweep_member_state_rosters();
         // A crash between the engine refusing a queued send and the host
         // seeing the refusal leaves its row to retract here.
         let refused = self
@@ -1335,11 +1336,33 @@ impl AppClient {
                         // Revive after the source write, so the revival reprojects the
                         // finalized row and its update supersedes the finalize update.
                         let revived = self.revive_published_local_send(published, &group_id_hex)?;
-                        Ok::<_, AppError>(finalized.into_iter().chain(revived))
+                        // A member-state write held for this send applies now,
+                        // from the durable result, in the same transaction as
+                        // the rest of the finalization. A failure keeps the
+                        // accepted fanout durable, so the replay applies it.
+                        let settled = self.app.settle_member_state_write(
+                            &self.state.label,
+                            &group_id_hex,
+                            &published.app_event_id,
+                            &source_message_id_hex,
+                        )?;
+                        Ok::<_, AppError>((finalized.into_iter().chain(revived), settled))
                     })
                 });
             match finalized {
-                Ok(row_updates) => updates.extend(row_updates),
+                Ok((row_updates, settled)) => {
+                    updates.extend(row_updates);
+                    if settled
+                        && let Err(error) = self.publish_member_state_chat_list_row(group_id_hex)
+                    {
+                        tracing::warn!(
+                            target: "marmot_app::client::projection",
+                            method = "finalize_published_app_message_source_retention",
+                            error_kind = error.privacy_safe_kind(),
+                            "member state chat-list row refresh deferred",
+                        );
+                    }
+                }
                 Err(error) => {
                     // Keep the accepted fanouts durable until projection can
                     // be repaired. Replaying them does not publish again.

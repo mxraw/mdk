@@ -97,6 +97,11 @@ pub use deployment::{
 pub mod conversation_presentation;
 mod conversions;
 mod directory_resources;
+mod member_state;
+pub use member_state::{
+    MARMOT_APP_EVENT_KIND_MEMBER_STATE, MEMBER_STATE_SESSION_TITLE_KEY,
+    MEMBER_STATE_VALUE_MAX_BYTES,
+};
 #[cfg(test)]
 mod directory_tests;
 mod drafts;
@@ -428,11 +433,12 @@ pub use relay_health::{
 pub use storage_sqlite::{
     BackupHistorySource, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
     ChatListMessageDeliveryState, ChatListMessagePreview, ChatListQuery, ChatListRow,
-    DeletionSource, ExistingDirectConversation, HistoryImportProvenance, HistoryImportSource,
-    MAX_TIMELINE_LIMIT, SelfMembership, TimelineAttachmentType, TimelineEditHistoryPage,
-    TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery, TimelineMessageRecord,
-    TimelinePage, TimelinePagination, TimelineReactionSummary, TimelineReplyPreview,
-    TimelineThreadRef, TimelineUserReaction, select_reusable_direct_conversation,
+    ChatSessionTitle, DeletionSource, ExistingDirectConversation, HistoryImportProvenance,
+    HistoryImportSource, MAX_TIMELINE_LIMIT, SelfMembership, TimelineAttachmentType,
+    TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery,
+    TimelineMessageRecord, TimelinePage, TimelinePagination, TimelineReactionSummary,
+    TimelineReplyPreview, TimelineThreadRef, TimelineUserReaction,
+    select_reusable_direct_conversation,
 };
 #[cfg(test)]
 use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;
@@ -2746,6 +2752,8 @@ impl MarmotApp {
             strict_quarantined_group_reads: false,
             #[cfg(test)]
             fail_drained_effect_checkpoints: false,
+            #[cfg(test)]
+            fail_next_send_after_accept: false,
             #[cfg(test)]
             test_sent_push_gossip: Vec::new(),
             #[cfg(test)]
